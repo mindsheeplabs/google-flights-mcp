@@ -4,7 +4,7 @@ An MCP server that searches Google Flights for fares and times. It only reads pr
 
 ## Run it
 
-Needs [uv](https://docs.astral.sh/uv/).
+Needs [uv](https://docs.astral.sh/uv/) and Python 3.11 or later. uv installs the rest: fast-flights, fastmcp and primp. No browser is needed.
 
 ```
 uv --directory <this folder> run server.py
@@ -16,11 +16,12 @@ uv --directory <this folder> run server.py
 - `get_cheapest_flights`: the same, sorted by price
 - `get_best_flights`: Google's recommended flights first
 - `search_cheapest_in_range`: cheapest pairs of one-way flights across a range of dates
-- `find_airports`: look up airport codes
+- `find_airports`: look up airport codes in a built-in list of common airports. The searches take any IATA code.
 - `get_server_status`
 
 ## Good to know
 
+- `airlines` takes names or IATA codes, separated by commas.
 - Prices are in IDR. Change `_CURRENCY` in `server.py` for another currency.
 - `SEARCH FAILED` does not mean there are no flights. The message gives the reason.
 - With a VPN on, Google may send its home page instead of results. Turn the VPN off.
@@ -29,7 +30,22 @@ uv --directory <this folder> run server.py
 - Some fares show "Price unavailable", and checked bags are not shown.
 - It reads data inside Google's page, so a change at Google can break it.
 
+## Tests
+
+```
+uv run pytest
+```
+
+They use made-up Google pages and send nothing.
+
 ## Changes
+
+### 2.0.0 (26 December 2026)
+
+- Moved to fast-flights 3, fastmcp 4 and primp 2, and dropped the packages it no longer needs.
+- Filtering by airline code (`CZ`) works; it used to remove every flight. `AirAsia`, `Jetstar`, `VietJet` and `Batik Air` now cover all of each group's codes.
+- The airport list is part of this repo, and airport lookup no longer relies on fast-flights.
+- Added offline tests.
 
 ### 1.1.0 (26 December 2026)
 
@@ -41,7 +57,7 @@ uv --directory <this folder> run server.py
 
 ## Built on
 
-[fast-flights](https://github.com/AWeirdDev/flights) and [google-flights-mcp](https://github.com/tistaharahap/google-flights-mcp).
+[fast-flights](https://github.com/AWeirdDev/flights) and [google-flights-mcp](https://github.com/tistaharahap/google-flights-mcp), which the airport list comes from.
 
 ## Licence
 

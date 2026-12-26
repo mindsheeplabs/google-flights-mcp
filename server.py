@@ -1,13 +1,7 @@
-"""Improved Google Flights MCP Server.
+"""Google Flights MCP server.
 
-Fixes from upstream:
-- Filters out flights with missing/empty details
-- Caps internal scraping to avoid empty results
-- Adds time-of-day filtering (depart_after, arrive_before, etc.)
-- Adds airline filtering
-- Adds date range search for finding cheapest across a period
-- Compact output format to fit more results in context
-- No stdout banner (all logging to stderr)
+Builds searches with fast-flights and reads the flight data Google embeds in its results
+page. Logs go to stderr only, because stdout carries the MCP messages.
 """
 
 from __future__ import annotations
@@ -21,97 +15,17 @@ import time
 from datetime import date, datetime, timedelta
 from typing import Optional
 
-from fast_flights import FlightData as _OrigFlightData, Passengers
-from fast_flights.flights_impl import TFSData
-from fast_flights.primp import Client
-from fast_flights import flights_pb2 as PB
+from fast_flights import FlightQuery, Passengers, create_query
 from fastmcp import FastMCP
+from primp import Client
+
+from airports import search_airports_local
 
 # All logging to stderr only
 logging.basicConfig(level=logging.INFO, stream=sys.stderr)
 logger = logging.getLogger(__name__)
 
 mcp = FastMCP("google-flights")
-
-
-# ---------------------------------------------------------------------------
-# Monkey-patch: Add airline filtering to FlightData protobuf (field 6)
-# This matches fast-flights v3 RC which adds `repeated string airlines = 6`
-# to the FlightData protobuf message, telling Google to filter server-side.
-# ---------------------------------------------------------------------------
-
-# Correctly generated serialized FileDescriptorProto with airlines field
-_PROTO_V2_BYTES = (
-    b'\n\x10flights_v2.proto"\x1a\n\x07Airport\x12\x0f\n\x07airport\x18\x02 \x01(\t'
-    b'"\x8e\x01\n\nFlightData\x12\x0c\n\x04date\x18\x02 \x01(\t'
-    b'\x12\x1d\n\x0bfrom_flight\x18\r \x01(\x0b2\x08.Airport'
-    b'\x12\x1b\n\tto_flight\x18\x0e \x01(\x0b2\x08.Airport'
-    b'\x12\x16\n\tmax_stops\x18\x05 \x01(\x05H\x00\x88\x01\x01'
-    b'\x12\x10\n\x08airlines\x18\x06 \x03(\tB\x0c\n\n_max_stops'
-    b'"k\n\x04Info\x12\x19\n\x04data\x18\x03 \x03(\x0b2\x0b.FlightData'
-    b'\x12\x13\n\x04seat\x18\t \x01(\x0e2\x05.Seat'
-    b'\x12\x1e\n\npassengers\x18\x08 \x03(\x0e2\n.Passenger'
-    b'\x12\x13\n\x04trip\x18\x13 \x01(\x0e2\x05.Trip'
-    b'*S\n\x04Seat\x12\x10\n\x0cUNKNOWN_SEAT\x10\x00\x12\x0b\n\x07ECONOMY\x10\x01'
-    b'\x12\x13\n\x0fPREMIUM_ECONOMY\x10\x02\x12\x0c\n\x08BUSINESS\x10\x03\x12\t\n\x05FIRST\x10\x04'
-    b'*E\n\x04Trip\x12\x10\n\x0cUNKNOWN_TRIP\x10\x00\x12\x0e\n\nROUND_TRIP\x10\x01'
-    b'\x12\x0b\n\x07ONE_WAY\x10\x02\x12\x0e\n\nMULTI_CITY\x10\x03'
-    b'*_\n\tPassenger\x12\x15\n\x11UNKNOWN_PASSENGER\x10\x00\x12\t\n\x05ADULT\x10\x01'
-    b'\x12\t\n\x05CHILD\x10\x02\x12\x12\n\x0eINFANT_IN_SEAT\x10\x03\x12\x11\n\rINFANT_ON_LAP\x10\x04'
-    b'b\x06proto3'
-)
-
-_AIRLINE_PATCH_OK = False
-
-try:
-    from google.protobuf import descriptor_pool as _descriptor_pool
-    from google.protobuf.internal import builder as _builder
-    import fast_flights.flights_pb2
-
-    # Use a separate pool to avoid symbol collisions with the already-loaded flights.proto
-    _pool = _descriptor_pool.DescriptorPool()
-    _pool.AddSerializedFile(_PROTO_V2_BYTES)
-
-    _fd = _pool.FindFileByName("flights_v2.proto")
-    _ns = {}
-    _builder.BuildMessageAndEnumDescriptors(_fd, _ns)
-    _builder.BuildTopDescriptorsAndMessages(_fd, "flights_v2_pb2", _ns)
-
-    # Patch the PB module so get_flights() uses our extended messages
-    fast_flights.flights_pb2.FlightData = _ns["FlightData"]
-    fast_flights.flights_pb2.Info = _ns["Info"]
-    PB.FlightData = _ns["FlightData"]
-    PB.Info = _ns["Info"]
-    _AIRLINE_PATCH_OK = True
-    logger.info("Patched protobuf with airline filtering support (field 6)")
-except Exception as e:
-    logger.warning(f"Could not patch protobuf for airline filtering: {e}")
-    logger.warning("Airline filtering will fall back to post-fetch filtering only")
-
-
-class FlightData(_OrigFlightData):
-    """Extended FlightData with airline filtering support.
-
-    Adds `airlines` parameter that encodes airline IATA codes into the
-    protobuf query, telling Google Flights to filter server-side.
-    """
-
-    __slots__ = ("date", "from_airport", "to_airport", "max_stops", "airlines")
-
-    def __init__(self, *, date, from_airport, to_airport, max_stops=None, airlines=None):
-        super().__init__(date=date, from_airport=from_airport, to_airport=to_airport, max_stops=max_stops)
-        self.airlines = airlines or []
-
-    def attach(self, info) -> None:
-        data = info.data.add()
-        data.date = self.date
-        data.from_flight.airport = self.from_airport
-        data.to_flight.airport = self.to_airport
-        if self.max_stops is not None:
-            data.max_stops = self.max_stops
-        if _AIRLINE_PATCH_OK:
-            for code in self.airlines:
-                data.airlines.append(code.upper())
 
 
 # ---------------------------------------------------------------------------
@@ -193,25 +107,31 @@ def _matches_time_filters(
 
 
 def _matches_airline(f: dict, airlines: Optional[str]) -> bool:
-    """Check if flight airline matches any in the comma-separated list."""
-    if not airlines:
+    """Whether the flight is with one of the comma-separated airlines."""
+    # Google has already filtered by code, and its names differ from the usual ones ("Wings Abadi Airlines").
+    if not airlines or _resolve_airline_codes(airlines):
         return True
     name = (f.get("name") or "").lower()
     for airline in airlines.split(","):
-        if airline.strip().lower() in name:
+        airline = airline.strip().lower()
+        if not airline:
+            continue
+        if len(airline) == 2:
+            if airline.upper() == f.get("code"):
+                return True
+        elif airline in name or f.get("code") in _AIRLINE_IATA_CODES.get(airline, "").split(","):
             return True
     return False
 
 
-# Common airline name -> IATA code mapping for protobuf-level filtering
-# Google Flights uses IATA codes in the protobuf query
+# Airline name -> IATA codes. Groups that fly under several codes list them all.
 _AIRLINE_IATA_CODES = {
-    "transnusa": "8B", "airasia": "AK", "airasia x": "D7", "airasia indonesia": "QZ",
-    "batik air": "ID", "garuda": "GA", "garuda indonesia": "GA", "citilink": "QG",
+    "transnusa": "8B", "airasia": "AK,QZ,FD,D7,Z2", "airasia x": "D7", "airasia indonesia": "QZ",
+    "batik air": "ID,OD", "garuda": "GA", "garuda indonesia": "GA", "citilink": "QG",
     "lion air": "JT", "wings air": "IW", "sriwijaya": "SJ", "nam air": "IN",
-    "singapore airlines": "SQ", "scoot": "TR", "jetstar": "3K", "jetstar asia": "3K",
+    "singapore airlines": "SQ", "scoot": "TR", "jetstar": "JQ,3K,GK", "jetstar asia": "3K",
     "cathay pacific": "CX", "thai airways": "TG", "thai smile": "WE",
-    "malaysia airlines": "MH", "vietnam airlines": "VN", "vietjet": "VJ",
+    "malaysia airlines": "MH", "vietnam airlines": "VN", "vietjet": "VJ,VZ",
     "bamboo airways": "QH", "philippine airlines": "PR", "cebu pacific": "5J",
     "korean air": "KE", "asiana": "OZ", "ana": "NH", "jal": "JL",
     "japan airlines": "JL", "qantas": "QF", "virgin australia": "VA",
@@ -229,29 +149,23 @@ _AIRLINE_IATA_CODES = {
 
 
 def _resolve_airline_codes(airlines_str: Optional[str]) -> list[str]:
-    """Convert comma-separated airline names/codes to IATA codes for protobuf query.
+    """IATA codes to ask Google for, from comma-separated names or codes.
 
-    Accepts either IATA codes directly (2 chars) or airline names.
-    Returns list of uppercase IATA codes.
+    Empty when any name is unknown: asking Google for only the others would hide that airline.
+    _matches_airline then filters the full results by name instead.
     """
-    if not airlines_str:
-        return []
     codes = []
-    for airline in airlines_str.split(","):
+    for airline in (airlines_str or "").split(","):
         airline = airline.strip()
         if not airline:
             continue
-        # If it's already a 2-char code, use it directly
         if len(airline) == 2:
             codes.append(airline.upper())
+        elif airline.lower() in _AIRLINE_IATA_CODES:
+            codes += _AIRLINE_IATA_CODES[airline.lower()].split(",")
         else:
-            # Look up by name
-            code = _AIRLINE_IATA_CODES.get(airline.lower())
-            if code:
-                codes.append(code)
-            else:
-                logger.warning(f"Unknown airline '{airline}', cannot map to IATA code. Will use post-fetch filter only.")
-    return codes
+            return []
+    return list(dict.fromkeys(codes))
 
 
 def _extract_price_number(price_str: str) -> float:
@@ -345,6 +259,7 @@ def _flight_from_data(item: list, is_best: bool) -> dict:
     duration = " ".join(p for p in (f"{hours} hr" if hours else "", f"{minutes} min" if minutes else "") if p)
     return {
         "is_best": is_best,
+        "code": info[0],
         "name": ", ".join(info[1]),
         "departure": _clock(info[4], info[5]),
         "arrival": _clock(info[7], info[8]),
@@ -393,49 +308,37 @@ def _do_search_sync(
     infants_on_lap: int = 0,
     airlines: Optional[list[str]] = None,
 ) -> list[dict]:
-    """Synchronous core of the search — called inside a thread with timeout."""
-    airline_codes = airlines or []
-    flight_data = [
-        FlightData(
-            date=departure_date,
-            from_airport=origin.upper(),
-            to_airport=destination.upper(),
-            airlines=airline_codes,
-        )
-    ]
+    """Synchronous core of the search, called inside a thread with a timeout."""
+    legs = [(departure_date, origin, destination)]
     if return_date:
-        flight_data.append(
-            FlightData(
-                date=return_date,
-                from_airport=destination.upper(),
-                to_airport=origin.upper(),
-                airlines=airline_codes,
-            )
-        )
+        legs.append((return_date, destination, origin))
 
-    passengers = Passengers(
-        adults=max(1, adults),
-        children=children,
-        infants_in_seat=infants_in_seat,
-        infants_on_lap=infants_on_lap,
+    query = create_query(
+        flights=[
+            FlightQuery(date=day, from_airport=a.upper(), to_airport=b.upper(), airlines=airlines or None)
+            for day, a, b in legs
+        ],
+        trip="round-trip" if return_date else "one-way",
+        seat=seat_class,
+        passengers=Passengers(
+            adults=max(1, adults),
+            children=children,
+            infants_in_seat=infants_in_seat,
+            infants_on_lap=infants_on_lap,
+        ),
+        language="en",
+        currency=_CURRENCY,
     )
 
-    trip = "round-trip" if return_date else "one-way"
-
-    tfs = TFSData.from_interface(
-        flight_data=flight_data, trip=trip, seat=seat_class, passengers=passengers,
-    ).as_b64().decode("utf-8")
-    params = {"tfs": tfs, "hl": "en", "tfu": "EgQIABABIgA", "curr": _CURRENCY}
-
-    res = Client(impersonate="chrome_126", verify=True, timeout=20).get(_FLIGHTS_URL, params=params)
+    # The same browser profile fast-flights uses. Its own fetcher hides the status code and address.
+    client = Client(impersonate="chrome_145", impersonate_os="macos", referer=True, cookie_store=True, timeout=20)
+    res = client.get(_FLIGHTS_URL, params=query.params())
     if res.status_code == 429:
         raise SearchBlocked("Google is limiting searches from this connection. Wait a few minutes and search again.")
     if res.status_code != 200:
         raise SearchFailed(f"Google answered with error {res.status_code}.")
-    _check_page(res.text, str(getattr(res, "url", "")))
-    flights = _parse_page(res.text)
-    valid = [f for f in flights if _flight_is_valid(f)]
-    return valid
+    _check_page(res.text, str(res.url))
+    return [f for f in _parse_page(res.text) if _flight_is_valid(f)]
 
 
 async def _do_search(
@@ -596,7 +499,7 @@ async def search_flights(
         depart_before: Only show flights departing before this time (HH:MM, e.g. '22:00')
         arrive_after: Only show flights arriving after this time (HH:MM)
         arrive_before: Only show flights arriving before this time (HH:MM, e.g. '18:00')
-        airlines: Comma-separated airline names or IATA codes (e.g. 'TransNusa,AirAsia' or '8B,QZ'). Known names are filtered server-side via Google; unknown names use post-fetch filtering.
+        airlines: Comma-separated airline names or IATA codes (e.g. 'TransNusa,AirAsia' or '8B,QZ')
 
     Returns:
         Formatted flight search results
@@ -629,23 +532,9 @@ async def find_airports(query: str, limit: int = 10) -> str:
     Returns:
         Formatted list of matching airports
     """
-    from fast_flights import search_airport
-    from google_flights_mcp.airport_data import search_airports_local
-
     results = search_airports_local(query, limit)
     if not results:
-        try:
-            fast_results = search_airport(query)
-            if fast_results:
-                results = [
-                    ("N/A", e.name.replace("_", " ").title(), "Unknown", "Unknown")
-                    for e in fast_results[:limit]
-                ]
-        except Exception:
-            pass
-
-    if not results:
-        return f"No airports found matching '{query}'"
+        return f"'{query}' is not in the built-in airport list. Searches accept any IATA code, so use the code directly."
 
     lines = [f"Airport Search: '{query}' — {len(results)} result(s)", "-" * 40]
     for code, name, city, country in results:
@@ -681,7 +570,7 @@ async def get_cheapest_flights(
         depart_before: Only flights departing before this time (HH:MM)
         arrive_after: Only flights arriving after this time (HH:MM)
         arrive_before: Only flights arriving before this time (HH:MM)
-        airlines: Comma-separated airline names to filter
+        airlines: Comma-separated airline names or IATA codes (e.g. 'TransNusa,AirAsia' or '8B,QZ')
 
     Returns:
         Cheapest flights sorted by price
@@ -727,7 +616,7 @@ async def get_best_flights(
         depart_before: Only flights departing before this time (HH:MM)
         arrive_after: Only flights arriving after this time (HH:MM)
         arrive_before: Only flights arriving before this time (HH:MM)
-        airlines: Comma-separated airline names to filter
+        airlines: Comma-separated airline names or IATA codes (e.g. 'TransNusa,AirAsia' or '8B,QZ')
 
     Returns:
         Best flights as determined by Google
@@ -784,7 +673,7 @@ async def search_cheapest_in_range(
         depart_before: Only flights departing before this time (HH:MM)
         arrive_after: Only flights arriving after this time (HH:MM)
         arrive_before: Only flights arriving before this time (HH:MM)
-        airlines: Comma-separated airline names to filter
+        airlines: Comma-separated airline names or IATA codes (e.g. 'TransNusa,AirAsia' or '8B,QZ')
         max_results: Maximum number of best options to return
 
     Returns:
@@ -966,7 +855,7 @@ async def get_server_status() -> str:
         Server status information
     """
     return (
-        "Google Flights MCP Server v1.1.0 (improved)\n"
+        "Google Flights MCP Server v2.0.0\n"
         "Status: online\n"
         "Data source: fast-flights (Google Flights scraper)\n"
         "Capabilities:\n"
