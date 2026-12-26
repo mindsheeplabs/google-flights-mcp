@@ -13,14 +13,17 @@ Fixes from upstream:
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import re
 import sys
-from dataclasses import asdict
+import time
 from datetime import date, datetime, timedelta
 from typing import Optional
 
-from fast_flights import FlightData as _OrigFlightData, Passengers, get_flights
+from fast_flights import FlightData as _OrigFlightData, Passengers
+from fast_flights.flights_impl import TFSData
+from fast_flights.primp import Client
 from fast_flights import flights_pb2 as PB
 from fastmcp import FastMCP
 
@@ -278,12 +281,104 @@ def _format_flight_compact(f: dict, index: int) -> str:
     return f"{index}. {name}{is_best} | {dep} -> {arr} | {dur} ({stops_txt}) | {price}"
 
 
-# Concurrency and retry settings
-_MAX_CONCURRENT = 4          # max parallel HTTP requests
-_MAX_RETRIES = 3             # retry attempts per search
-_RETRY_DELAYS = [1.0, 2.0, 4.0]  # exponential backoff seconds
-_REQUEST_TIMEOUT = 30.0      # timeout per single search (seconds)
+# Concurrency and retry settings. Kept gentle on purpose: bursts trigger Google's
+# "Verifying..." check. We never try to get past that check, only wait and retry.
+_MAX_CONCURRENT = 2          # max parallel searches
+_MIN_GAP = 1.5               # seconds between search starts
+_MAX_ATTEMPTS = 3
+_RETRY_DELAYS = [5.0, 12.0]  # seconds before attempts 2 and 3
+_SEARCH_TIMEOUT = 30.0       # one attempt
+_BLOCK_COOLDOWN = 45.0       # after a block, fail fast for this long
 _SEMAPHORE = asyncio.Semaphore(_MAX_CONCURRENT)
+_CURRENCY = "IDR"
+_FLIGHTS_URL = "https://www.google.com/travel/flights"
+_blocked_until = 0.0
+_next_start = 0.0
+
+
+class SearchFailed(Exception):
+    """The search did not complete. This is NOT the same as 'no flights'."""
+    retry = True
+
+
+class SearchBlocked(SearchFailed):
+    """Google showed its automated-visitor check."""
+
+
+class HomePageReturned(SearchFailed):
+    """Google ignored the search and sent its home page."""
+    retry = False
+
+
+def _page_title(html: str) -> str:
+    m = re.search(r"<title[^>]*>(.*?)</title>", html, re.S)
+    return m.group(1).strip() if m else ""
+
+
+def _check_page(html: str, url: str = "") -> None:
+    """Raise if this is not a results page."""
+    title = _page_title(html)
+    if title.startswith("Verifying") or "/sorry/" in url or "unusual traffic" in html:
+        raise SearchBlocked("Google asked for its automated-visitor check. Wait a few minutes and search again.")
+    if "consent.google.com" in url or title.startswith("Before you continue"):
+        raise SearchFailed("Google showed its cookie consent page instead of results.")
+    if title.startswith("Find Cheap Flights"):
+        raise HomePageReturned(
+            "Google sent its home page instead of results. This happens when a VPN is on: "
+            "turn the VPN off and search again."
+        )
+
+
+def _clock(day: list, hm: list) -> str:
+    """[2027, 4, 12] + [8, 40] -> '8:40 AM on Mon, Apr 12' (Google drops zeros)."""
+    hour = (hm[0] if hm else 0) or 0
+    minute = (hm[1] if len(hm or []) > 1 else 0) or 0
+    d = date(*day)
+    return f"{hour % 12 or 12}:{minute:02d} {'AM' if hour < 12 else 'PM'} on {d:%a, %b} {d.day}"
+
+
+def _flight_from_data(item: list, is_best: bool) -> dict:
+    info = item[0]
+    legs = info[2]
+    price = item[1][0][1] if item[1] and item[1][0] and len(item[1][0]) > 1 else None
+    hours, minutes = divmod(info[9], 60)
+    duration = " ".join(p for p in (f"{hours} hr" if hours else "", f"{minutes} min" if minutes else "") if p)
+    return {
+        "is_best": is_best,
+        "name": ", ".join(info[1]),
+        "departure": _clock(info[4], info[5]),
+        "arrival": _clock(info[7], info[8]),
+        "duration": duration,
+        "stops": len(legs) - 1,
+        "price": f"{_CURRENCY} {price}" if price else "Price unavailable",
+    }
+
+
+def _parse_page(html: str) -> list[dict]:
+    """Read the flights from the data Google embeds in the page.
+
+    This does not depend on the page's layout, which Google changes. Raises if the page
+    arrived without flight data: on some routes Google only loads it afterwards.
+    """
+    m = re.search(r"key: 'ds:1'.*?data:(.*?), sideChannel", html, re.S)
+    if m:
+        data = json.loads(m.group(1))
+        groups = [(data[i], i == 2) for i in (2, 3) if len(data) > i and data[i]]
+        if groups:
+            flights = []
+            for group, is_best in groups:
+                for item in group[0] or []:
+                    try:
+                        flights.append(_flight_from_data(item, is_best))
+                    except (IndexError, TypeError, ValueError) as e:
+                        logger.warning(f"Skipped a flight that could not be read: {e!r}")
+            if flights or not any(g[0][0] for g in groups):
+                return flights
+            raise SearchFailed("Google sent flights but they could not be read. The page format may have changed.")
+    raise SearchFailed(
+        "The page arrived without any flights. Google loads some routes later, or there may be none. "
+        "Check this route on the Google Flights website."
+    )
 
 
 def _do_search_sync(
@@ -327,16 +422,18 @@ def _do_search_sync(
 
     trip = "round-trip" if return_date else "one-way"
 
-    result = get_flights(
-        flight_data=flight_data,
-        trip=trip,
-        seat=seat_class,
-        passengers=passengers,
-        fetch_mode="fallback",
-    )
+    tfs = TFSData.from_interface(
+        flight_data=flight_data, trip=trip, seat=seat_class, passengers=passengers,
+    ).as_b64().decode("utf-8")
+    params = {"tfs": tfs, "hl": "en", "tfu": "EgQIABABIgA", "curr": _CURRENCY}
 
-    result_dict = asdict(result)
-    flights = result_dict.get("flights", [])
+    res = Client(impersonate="chrome_126", verify=True, timeout=20).get(_FLIGHTS_URL, params=params)
+    if res.status_code == 429:
+        raise SearchBlocked("Google is limiting searches from this connection. Wait a few minutes and search again.")
+    if res.status_code != 200:
+        raise SearchFailed(f"Google answered with error {res.status_code}.")
+    _check_page(res.text, str(getattr(res, "url", "")))
+    flights = _parse_page(res.text)
     valid = [f for f in flights if _flight_is_valid(f)]
     return valid
 
@@ -359,11 +456,20 @@ async def _do_search(
         airlines: List of IATA airline codes for server-side filtering (e.g. ['QZ', 'ID']).
                   These are passed in the protobuf query so Google filters before returning results.
     """
+    global _blocked_until, _next_start
     route = f"{origin}->{destination} {departure_date}"
-    loop = asyncio.get_event_loop()
+    loop = asyncio.get_running_loop()
+    error: SearchFailed = SearchFailed("Unknown error.")
 
-    for attempt in range(_MAX_RETRIES):
+    for attempt in range(_MAX_ATTEMPTS):
+        if attempt:
+            await asyncio.sleep(_RETRY_DELAYS[attempt - 1])
         async with _SEMAPHORE:
+            if time.monotonic() < _blocked_until:
+                raise SearchBlocked("Google asked for its automated-visitor check a moment ago, so this search was not sent. Wait a few minutes and search again.")
+            start = max(time.monotonic(), _next_start)
+            _next_start = start + _MIN_GAP
+            await asyncio.sleep(start - time.monotonic() if start > time.monotonic() else 0)
             try:
                 valid = await asyncio.wait_for(
                     loop.run_in_executor(
@@ -374,23 +480,30 @@ async def _do_search(
                             infants_on_lap, airlines,
                         ),
                     ),
-                    timeout=_REQUEST_TIMEOUT,
+                    timeout=_SEARCH_TIMEOUT,
                 )
                 logger.info(f"Search {route}: {len(valid)} valid (attempt {attempt + 1})")
                 return valid
             except asyncio.TimeoutError:
-                logger.warning(f"Timeout on {route} (attempt {attempt + 1}/{_MAX_RETRIES})")
+                error = SearchFailed("The search timed out.")
+            except SearchFailed as e:
+                error = e
             except Exception as e:
-                logger.warning(f"Error on {route} (attempt {attempt + 1}/{_MAX_RETRIES}): {e}")
+                error = SearchFailed(f"{type(e).__name__}: {str(e)[:200]}")
+        logger.warning(f"{route} attempt {attempt + 1}/{_MAX_ATTEMPTS}: {error}")
+        if not error.retry:
+            break
 
-        # Backoff before retry
-        if attempt < _MAX_RETRIES - 1:
-            delay = _RETRY_DELAYS[min(attempt, len(_RETRY_DELAYS) - 1)]
-            logger.info(f"Retrying {route} in {delay}s...")
-            await asyncio.sleep(delay)
+    if isinstance(error, SearchBlocked):
+        _blocked_until = time.monotonic() + _BLOCK_COOLDOWN
+    raise error
 
-    logger.error(f"All {_MAX_RETRIES} attempts failed for {route}")
-    return []
+
+def _failure_text(origin: str, destination: str, when: str, error: Exception) -> str:
+    return (
+        f"SEARCH FAILED: {origin} -> {destination} on {when}\n{error}\n"
+        "This does not mean there are no flights."
+    )
 
 
 def _apply_filters(
@@ -489,11 +602,14 @@ async def search_flights(
         Formatted flight search results
     """
     airline_codes = _resolve_airline_codes(airlines)
-    flights = await _do_search(
-        origin, destination, departure_date, return_date,
-        seat_class, adults, children, infants_in_seat, infants_on_lap,
-        airlines=airline_codes,
-    )
+    try:
+        flights = await _do_search(
+            origin, destination, departure_date, return_date,
+            seat_class, adults, children, infants_in_seat, infants_on_lap,
+            airlines=airline_codes,
+        )
+    except SearchFailed as e:
+        return _failure_text(origin, destination, departure_date, e)
     flights = _apply_filters(flights, depart_after, depart_before, arrive_after, arrive_before, airlines)
 
     return _format_results(
@@ -571,7 +687,10 @@ async def get_cheapest_flights(
         Cheapest flights sorted by price
     """
     airline_codes = _resolve_airline_codes(airlines)
-    flights = await _do_search(origin, destination, departure_date, seat_class=seat_class, adults=adults, airlines=airline_codes)
+    try:
+        flights = await _do_search(origin, destination, departure_date, seat_class=seat_class, adults=adults, airlines=airline_codes)
+    except SearchFailed as e:
+        return _failure_text(origin, destination, departure_date, e)
     flights = _apply_filters(flights, depart_after, depart_before, arrive_after, arrive_before, airlines)
     flights.sort(key=lambda f: _extract_price_number(f.get("price", "")))
 
@@ -614,7 +733,10 @@ async def get_best_flights(
         Best flights as determined by Google
     """
     airline_codes = _resolve_airline_codes(airlines)
-    flights = await _do_search(origin, destination, departure_date, seat_class=seat_class, adults=adults, airlines=airline_codes)
+    try:
+        flights = await _do_search(origin, destination, departure_date, seat_class=seat_class, adults=adults, airlines=airline_codes)
+    except SearchFailed as e:
+        return _failure_text(origin, destination, departure_date, e)
     flights = _apply_filters(flights, depart_after, depart_before, arrive_after, arrive_before, airlines)
     # Prioritize best-flagged flights
     best = [f for f in flights if f.get("is_best")]
@@ -704,9 +826,11 @@ async def search_cheapest_in_range(
     outbound_by_date: dict[str, list[dict]] = {}
     outbound_ok = 0
     outbound_fail = 0
-    for result in outbound_results:
+    failed: list[str] = []
+    for day, result in zip(dates_to_search, outbound_results):
         if isinstance(result, Exception):
             outbound_fail += 1
+            failed.append(f"out {day}: {result}")
             continue
         dep_date, flights = result
         if flights:
@@ -715,6 +839,8 @@ async def search_cheapest_in_range(
 
     logger.info(f"Outbound phase: {outbound_ok} dates with flights, {outbound_fail} failures, out of {total_outbound}")
 
+    if not outbound_by_date and failed:
+        return _failure_text(origin, destination, f"{date_from} to {date_to}", Exception("\n".join(failed)))
     if not outbound_by_date:
         return (
             f"No outbound flights found for {origin} -> {destination} "
@@ -747,9 +873,10 @@ async def search_cheapest_in_range(
     return_by_date: dict[str, list[dict]] = {}
     return_ok = 0
     return_fail = 0
-    for result in return_results:
+    for day, result in zip(sorted(all_return_dates), return_results):
         if isinstance(result, Exception):
             return_fail += 1
+            failed.append(f"back {day}: {result}")
             continue
         ret_date, flights = result
         if flights:
@@ -787,6 +914,8 @@ async def search_cheapest_in_range(
                     "total_price": total,
                 })
 
+    if not combos and failed:
+        return _failure_text(origin, destination, f"{date_from} to {date_to}", Exception("\n".join(failed)))
     if not combos:
         return (
             f"Found outbound flights but no matching return flights for "
@@ -822,6 +951,10 @@ async def search_cheapest_in_range(
             f"{ret.get('duration','')} | {ret.get('price','')}"
         )
 
+    if failed:
+        lines.append(f"\nINCOMPLETE: {len(failed)} date(s) could not be searched, so a cheaper option may be missing:")
+        lines.extend(f"  {f}" for f in failed)
+
     return "\n".join(lines)
 
 
@@ -833,7 +966,7 @@ async def get_server_status() -> str:
         Server status information
     """
     return (
-        "Google Flights MCP Server v1.0.0 (improved)\n"
+        "Google Flights MCP Server v1.1.0 (improved)\n"
         "Status: online\n"
         "Data source: fast-flights (Google Flights scraper)\n"
         "Capabilities:\n"
