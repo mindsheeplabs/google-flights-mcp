@@ -42,3 +42,7 @@ uv --directory <this folder> run server.py
 ## Built on
 
 [fast-flights](https://github.com/AWeirdDev/flights) and [google-flights-mcp](https://github.com/tistaharahap/google-flights-mcp).
+
+## Licence
+
+MIT, see [LICENSE](LICENSE). Notices for the work it builds on are in [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES).
