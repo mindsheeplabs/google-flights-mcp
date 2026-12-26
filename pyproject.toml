@@ -1,0 +1,14 @@
+[project]
+name = "google-flights-server"
+version = "1.0.0"
+description = "Improved Google Flights MCP server"
+requires-python = ">=3.11"
+dependencies = [
+    "fast-flights>=0.3.0",
+    "fastmcp>=3.0.0",
+    "pydantic>=2.0.0",
+    "google-flights-mcp",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["."]
